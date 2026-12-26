@@ -16,7 +16,7 @@ mod unfreeze {
     use nu_system::ForegroundChild;
     use nu_test_support::tester::NuTester;
     use std::{
-        process::{Command, Stdio},
+        process::{ChildStdin, Command, Stdio},
         sync::{Arc, Mutex},
     };
 
@@ -29,28 +29,34 @@ mod unfreeze {
 
     impl FrozenProcess {
         fn new(tester: &mut NuTester, freezes: usize) -> Result<Self> {
-            Ok(Self::group(tester, &[freezes], 0)?.remove(0))
+            let script = "kill -STOP $$;".repeat(freezes);
+            Ok(Self::group(tester, &[&script], 0)?.remove(0).0)
         }
 
-        fn group(tester: &mut NuTester, stops: &[usize], leader: usize) -> Result<Vec<Self>> {
+        fn group(
+            tester: &mut NuTester,
+            scripts: &[&str],
+            leader: usize,
+        ) -> Result<Vec<(Self, ChildStdin)>> {
             let state = Arc::default();
             let mut children = Vec::new();
             // Spawn the leader first, then publish stops in job ID order.
-            let mut counts = stops.to_vec();
-            counts.swap(0, leader);
+            let mut scripts = scripts.to_vec();
+            scripts.swap(0, leader);
             // Spawn all members before releasing any foreground leases.
-            for count in counts {
+            for script in scripts {
                 let mut command = Command::new("sh");
                 command
-                    .args(["-c", &"kill -STOP $$;".repeat(count)])
-                    .stdin(Stdio::null())
+                    .args(["-c", script])
+                    .stdin(Stdio::piped())
                     .stdout(Stdio::null())
                     .stderr(Stdio::null());
                 children.push(ForegroundChild::spawn(command, false, true, &state)?);
             }
             children.swap(0, leader);
             let mut result = Vec::new();
-            for child in children {
+            for mut child in children {
+                let input = child.as_mut().stdin.take().unwrap();
                 let jobs = tester.engine_state.jobs.clone();
                 let id = jobs.lock().unwrap().next_id();
                 let pid = child.pid();
@@ -60,7 +66,7 @@ mod unfreeze {
                     Some("sh".into()),
                 );
                 ChildProcess::new(child, None, false, Span::test_data(), Some(callback))?.wait()?;
-                result.push(Self { jobs, id, pid });
+                result.push((Self { jobs, id, pid }, input));
             }
             Ok(result)
         }
@@ -88,7 +94,9 @@ mod unfreeze {
     ) -> Result {
         let mut tester = test();
         // Job 2 stops twice, either as leader or as the last remaining member.
-        let _group = FrozenProcess::group(&mut tester, &[1, 2, 1, 1], leader)?;
+        let mut scripts = ["kill -STOP $$;"; 4];
+        scripts[1] = "kill -STOP $$; kill -STOP $$;";
+        let _group = FrozenProcess::group(&mut tester, &scripts, leader)?;
         tester.run::<()>(command)?;
         tester.run("job list | get id").expect_value_eq([2])?;
         tester
@@ -102,7 +110,7 @@ mod unfreeze {
     #[cfg_attr(ci, serial)]
     fn resumes_leader_immediately_after_killing_member() -> Result {
         let mut tester = test();
-        let _group = FrozenProcess::group(&mut tester, &[1, 1], 0)?;
+        let _group = FrozenProcess::group(&mut tester, &["kill -STOP $$;"; 2], 0)?;
         tester.run::<()>("job kill 2; job unfreeze 1")?;
         tester.run("job list | is-empty").expect_value_eq(true)
     }
@@ -112,39 +120,14 @@ mod unfreeze {
     fn continued_member_rejoins_the_active_foreground_group() -> Result {
         let mut tester = test();
         let independent = FrozenProcess::new(&mut tester, 1)?;
-        let state = Arc::default();
-        let mut children = Vec::new();
-        for script in [
+        let scripts = [
             "kill -STOP $$; kill -STOP $$; read -r x; exit 7",
             "kill -STOP $$; read -r x; exit 0",
-        ] {
-            let mut command = Command::new("sh");
-            command
-                .args(["-c", script])
-                .stdin(Stdio::piped())
-                .stdout(Stdio::null())
-                .stderr(Stdio::null());
-            children.push(ForegroundChild::spawn(command, false, true, &state)?);
-        }
-        let table = tester.engine_state.jobs.clone();
-        let mut members = Vec::new();
-        for mut child in children {
-            let input = child.as_mut().stdin.take().unwrap();
-            let pid = child.pid();
-            let id = table.lock().unwrap().next_id();
-            let callback = PostWaitCallback::for_job_control(&tester.engine_state, Some(pid), None);
-            ChildProcess::new(child, None, false, Span::test_data(), Some(callback))?.wait()?;
-            members.push((
-                FrozenProcess {
-                    jobs: table.clone(),
-                    id,
-                    pid,
-                },
-                input,
-            ));
-        }
+        ];
+        let mut members = FrozenProcess::group(&mut tester, &scripts, 0)?;
         let (b, release_b) = members.pop().unwrap();
         let (a, release_a) = members.pop().unwrap();
+        let table = a.jobs.clone();
         let (tx, rx) = std::sync::mpsc::channel();
         let mut jobs = table.lock().unwrap();
         let changed = jobs.job_removed();
@@ -268,27 +251,13 @@ mod unfreeze {
     #[cfg_attr(ci, serial)]
     fn wait_tracks_external_continue_until_exit_or_refreeze(#[case] refreeze: bool) -> Result {
         let mut tester = test();
-        let mut command = Command::new("sh");
-        command
-            .args([
-                "-c",
-                if refreeze {
-                    "kill -STOP $$; read -r line; kill -STOP $$; exit 0"
-                } else {
-                    "kill -STOP $$; read -r line; exit 0"
-                },
-            ])
-            .stdin(Stdio::piped())
-            .stdout(Stdio::null())
-            .stderr(Stdio::null());
-        let mut child = ForegroundChild::spawn(command, false, true, &Arc::default())?;
-        let stdin = child.as_mut().stdin.take().unwrap();
-        let pid = child.pid();
-        let jobs = tester.engine_state.jobs.clone();
-        let id = jobs.lock().unwrap().next_id();
-        let callback = PostWaitCallback::for_job_control(&tester.engine_state, Some(pid), None);
-        ChildProcess::new(child, None, false, Span::test_data(), Some(callback))?.wait()?;
-        let child = FrozenProcess { jobs, id, pid };
+        let script = if refreeze {
+            "kill -STOP $$; read -r line; kill -STOP $$; exit 0"
+        } else {
+            "kill -STOP $$; read -r line; exit 0"
+        };
+        let (child, stdin) = FrozenProcess::group(&mut tester, &[script], 0)?.remove(0);
+        let (id, pid) = (child.id, child.pid);
         assert!(
             Command::new("kill")
                 .args(["-CONT", &pid.to_string()])

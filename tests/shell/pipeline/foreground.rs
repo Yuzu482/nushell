@@ -28,14 +28,6 @@ fn with_nu<T>(
     args: &[&str],
     run: impl FnOnce(&mut File, &mut UnixStream) -> io::Result<T>,
 ) -> io::Result<T> {
-    with_nu_exit(args, None, run)
-}
-
-fn with_nu_exit<T>(
-    args: &[&str],
-    exit_timeout: Option<Duration>,
-    run: impl FnOnce(&mut File, &mut UnixStream) -> io::Result<T>,
-) -> io::Result<T> {
     let lock = PTY_LOCK.lock().unwrap_or_else(|e| e.into_inner());
 
     let pty = openpty(None, None)?;
@@ -70,53 +62,14 @@ fn with_nu_exit<T>(
 
     let mut terminal = File::from(pty.master);
     let result = run(&mut terminal, &mut output);
-    let (value, status) = if let Some(timeout) = exit_timeout {
-        // The final output can precede process exit. Closing the master here
-        // would hang up Nu even after a successful interaction.
-        let phase = if result.is_ok() {
-            "exit"
-        } else {
-            "interaction"
-        };
-        match result.and_then(|value| Ok((value, wait_for_exit(&mut child, timeout)?))) {
-            Ok(done) => done,
-            Err(error) => {
-                drop(terminal);
-                // Nu may already be exiting on hangup. Always try to reap it.
-                let kill = child.kill();
-                let cleanup = wait_for_exit(&mut child, timeout);
-                return Err(io::Error::new(
-                    error.kind(),
-                    format!("{phase}: {error}; cleanup: kill={kill:?}, wait={cleanup:?}"),
-                ));
-            }
-        }
-    } else {
-        drop(terminal);
-        if result.is_err() {
-            let _ = child.kill();
-        }
-        let status = child.wait()?;
-        (result?, status)
-    };
+    drop(terminal);
+    if result.is_err() {
+        let _ = child.kill();
+    }
+    let status = child.wait()?;
+    let value = result?;
     assert!(status.success(), "nu exited with {status}");
     Ok(value)
-}
-
-fn wait_for_exit(
-    child: &mut std::process::Child,
-    timeout: Duration,
-) -> io::Result<std::process::ExitStatus> {
-    let start = nu_utils::time::Instant::now();
-    loop {
-        if let Some(status) = child.try_wait()? {
-            return Ok(status);
-        }
-        if start.elapsed() >= timeout {
-            return Err(io::Error::new(io::ErrorKind::TimedOut, "Nu did not exit"));
-        }
-        std::thread::sleep(Duration::from_millis(10));
-    }
 }
 
 fn run_pipeline(code: &str, keys: &[u8]) -> io::Result<Vec<String>> {
@@ -143,7 +96,7 @@ fn run_pipeline(code: &str, keys: &[u8]) -> io::Result<Vec<String>> {
     })
 }
 
-fn read_until(output: &mut UnixStream, mut stop: impl FnMut(&str) -> bool) -> io::Result<()> {
+fn read_until(output: &mut UnixStream, stop: impl Fn(&str) -> bool) -> io::Result<()> {
     let mut buf = String::new();
     let mut chunk = [0u8; 4096];
 
@@ -191,36 +144,25 @@ fn late_joiner_keeps_terminal_without_extending_resume() -> Result {
         } | ignore
         print finished
     "#;
-    let mut returned = false;
-    let mut got_second = false;
-    let mut finished = false;
-    with_nu_exit(
-        &["-n", "-i", "-c", code],
-        Some(Duration::from_secs(15)),
-        |terminal, output| {
-            read_until(output, |s| has_line(s, "returned"))?;
-            returned = true;
-            // Darwin drains the controlling terminal on session leader exit.
-            // We read output from the socket, so no one consumes PTY echo.
-            let mut attrs = tcgetattr(&*terminal)?;
-            attrs
-                .local_flags
-                .remove(LocalFlags::ECHO | LocalFlags::ECHONL);
-            tcsetattr(&*terminal, SetArg::TCSANOW, &attrs)?;
-            terminal.write_all(b"second\n")?;
-            read_until(output, |s| {
-                got_second = has_line(s, "got-second");
-                finished = has_line(s, "finished");
-                got_second && finished
-            })
-        },
-    )
-    .map_err(|err| {
-        io::Error::new(
-            err.kind(),
-            format!("{err}; returned={returned}, got-second={got_second}, finished={finished}"),
-        )
+    let rest = with_nu(&["-n", "-i", "-c", code], |terminal, output| {
+        read_until(output, |s| has_line(s, "returned"))?;
+        // Darwin drains the controlling terminal on session leader exit.
+        // We read output from the socket, so no one consumes PTY echo.
+        let mut attrs = tcgetattr(&*terminal)?;
+        attrs
+            .local_flags
+            .remove(LocalFlags::ECHO | LocalFlags::ECHONL);
+        tcsetattr(&*terminal, SetArg::TCSANOW, &attrs)?;
+        terminal.write_all(b"second\n")?;
+        // Keep the terminal open until EOF. with_nu checks the exit status.
+        let mut rest = String::new();
+        output
+            .read_to_string(&mut rest)
+            .map_err(|err| io::Error::new(err.kind(), format!("{err}, read so far: {rest:?}")))?;
+        Ok(rest)
     })?;
+    assert!(has_line(&rest, "got-second"), "{rest:?}");
+    assert!(has_line(&rest, "finished"), "{rest:?}");
     Ok(())
 }
 
@@ -489,23 +431,17 @@ print("resumed",file=sys.stderr,flush=True)' $sentinel MIGRATE
             for id in (job list | get id) { job kill $id; job wait $id }
             print (job list | is-empty)
         "#.replace("MIGRATE", if migrate { "1" } else { "0" });
-        with_nu_exit(
-            &["-n", "-i", "-c", &code],
-            Some(Duration::from_secs(15)),
-            |_, output| {
-                let mut text = String::new();
-                output.read_to_string(&mut text)?;
-                assert!(text.contains("member "), "{text}");
-                assert!(!text.contains("unexpected"), "{text}");
-                assert_eq!(has_line(&text, "rejected"), migrate, "{text}");
-                assert_eq!(has_line(&text, "resumed"), !migrate, "{text}");
-                if migrate {
-                    assert!(text.contains("process changed group or session"), "{text}");
-                }
-                assert_eq!(text.lines().filter(|s| *s == "true").count(), 2, "{text}");
-                Ok(())
-            },
-        )?;
+        let text = with_nu(&["-n", "-i", "-c", &code], |_, output| {
+            io::read_to_string(output)
+        })?;
+        assert!(text.contains("member "), "{text}");
+        assert!(!text.contains("unexpected"), "{text}");
+        assert_eq!(has_line(&text, "rejected"), migrate, "{text}");
+        assert_eq!(has_line(&text, "resumed"), !migrate, "{text}");
+        if migrate {
+            assert!(text.contains("process changed group or session"), "{text}");
+        }
+        assert_eq!(text.lines().filter(|s| *s == "true").count(), 2, "{text}");
     }
     Ok(())
 }
@@ -537,23 +473,17 @@ fn unfreeze_reports_only_the_member_that_stopped_again() -> Result {
         job wait $other
         print (job list | is-empty)
     "#;
-    with_nu_exit(
-        &["-n", "-i", "-c", code],
-        Some(Duration::from_secs(15)),
-        |_, output| {
-            let mut text = String::new();
-            output.read_to_string(&mut text)?;
-            let expected = text
-                .lines()
-                .find_map(|s| s.strip_prefix("expected="))
-                .unwrap();
-            let messages: Vec<_> = text.lines().filter(|s| s.contains("re-frozen")).collect();
-            assert_eq!(messages, [format!("Job {expected} is re-frozen")], "{text}");
-            assert!(has_line(&text, "exit=7"), "{text}");
-            assert_eq!(text.lines().filter(|s| *s == "true").count(), 2, "{text}");
-            Ok(())
-        },
-    )?;
+    let text = with_nu(&["-n", "-i", "-c", code], |_, output| {
+        io::read_to_string(output)
+    })?;
+    let expected = text
+        .lines()
+        .find_map(|s| s.strip_prefix("expected="))
+        .unwrap();
+    let messages: Vec<_> = text.lines().filter(|s| s.contains("re-frozen")).collect();
+    assert_eq!(messages, [format!("Job {expected} is re-frozen")], "{text}");
+    assert!(has_line(&text, "exit=7"), "{text}");
+    assert_eq!(text.lines().filter(|s| *s == "true").count(), 2, "{text}");
     Ok(())
 }
 

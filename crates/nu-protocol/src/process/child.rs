@@ -446,16 +446,16 @@ impl PostWaitCallback {
             .routes_output_to_job_output()
             .then(|| Arc::clone(&engine_state.job_output));
 
+        let announce = move |job_id: crate::JobId| {
+            let mut writer = JobOutputWriter::new(job_output.as_deref(), std::io::stdout(), |s| {
+                s.is_terminal() && std::io::stderr().is_terminal()
+            });
+            let _ = writer.write_all(format!("\nJob {} is frozen\n", job_id.get()).as_bytes());
+            let _ = writer.flush();
+        };
+
         #[cfg(unix)]
         {
-            let announce = move |job_id: crate::JobId| {
-                let mut writer =
-                    JobOutputWriter::new(job_output.as_deref(), std::io::stdout(), |s| {
-                        s.is_terminal() && std::io::stderr().is_terminal()
-                    });
-                let _ = writer.write_all(format!("\nJob {} is frozen\n", job_id.get()).as_bytes());
-                let _ = writer.flush();
-            };
             Self {
                 once: None,
                 control: Some(JobControl {
@@ -485,13 +485,7 @@ impl PostWaitCallback {
                 }));
 
                 if is_interactive {
-                    let mut writer =
-                        JobOutputWriter::new(job_output.as_deref(), std::io::stdout(), |s| {
-                            s.is_terminal() && std::io::stderr().is_terminal()
-                        });
-                    let _ =
-                        writer.write_all(format!("\nJob {} is frozen\n", job_id.get()).as_bytes());
-                    let _ = writer.flush();
+                    announce(job_id);
                 }
             }
         })
